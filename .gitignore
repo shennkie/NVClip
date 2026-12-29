@@ -1,0 +1,13 @@
+deps/
+build/
+dist/
+out/
+.vs/
+*.dll
+*.exe
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.log
