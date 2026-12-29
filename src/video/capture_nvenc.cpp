@@ -362,6 +362,8 @@ struct CaptureNvencPipeline::Impl {
     int64_t last_input_pts_us = -1;
     int64_t last_output_dts_us = -1;
     int64_t last_frame_arrival_us = -1;
+    int64_t next_capture_pts_us = -1;
+    uint32_t last_paced_fps = 0;
     bool first_encoded_frame = true;
 
     void SetError(const std::string& msg) {
@@ -1207,6 +1209,8 @@ struct CaptureNvencPipeline::Impl {
         capture_item_closed.store(false, std::memory_order_release);
         session_received_any_frame = false;
         active_capture_mode = CaptureMode::Idle;
+        next_capture_pts_us = -1;
+        last_paced_fps = 0;
     }
 
     bool ApplyCursorSetting() {
@@ -1342,7 +1346,7 @@ struct CaptureNvencPipeline::Impl {
             frame_pool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
                 winrt_d3d_device,
                 winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                4,
                 size);
             pool_size = size;
 
@@ -1360,6 +1364,15 @@ struct CaptureNvencPipeline::Impl {
                     L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsBorderRequired")) {
                 try {
                     capture_session.IsBorderRequired(false);
+                } catch (...) {
+                }
+            }
+
+            // Unthrottle Windows 11 WGC capture cadence for high-FPS (120/144/180/240 FPS)
+            if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval")) {
+                try {
+                    capture_session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{0});
                 } catch (...) {
                 }
             }
@@ -1518,7 +1531,7 @@ struct CaptureNvencPipeline::Impl {
                 frame_pool.Recreate(
                     winrt_d3d_device,
                     winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    4,
                     content_size);
                 pool_size = content_size;
             } catch (...) {
@@ -1542,13 +1555,20 @@ struct CaptureNvencPipeline::Impl {
         const uint32_t target_fps = static_cast<uint32_t>(std::clamp(cfg_copy.fps, 15, 240));
         const int64_t target_interval_us = 1'000'000LL / target_fps;
 
-        // Pace capture to target FPS when display refresh rate exceeds recording FPS
-        if (last_input_pts_us >= 0) {
-            const int64_t delta_us = now_us - last_input_pts_us;
-            const int64_t min_interval_us = (target_interval_us * 85) / 100;
-            if (delta_us < min_interval_us) {
-                return true;
-            }
+        // Fractional-frame accumulator pacer for smooth 30-240 FPS capture
+        if (target_fps != last_paced_fps) {
+            next_capture_pts_us = -1;
+            last_paced_fps = target_fps;
+        }
+        if (next_capture_pts_us < 0 || (now_us - next_capture_pts_us) > (target_interval_us * 3)) {
+            next_capture_pts_us = now_us;
+        }
+        if (now_us < next_capture_pts_us - (target_interval_us / 4)) {
+            return true;
+        }
+        next_capture_pts_us += target_interval_us;
+        if (now_us > next_capture_pts_us + target_interval_us) {
+            next_capture_pts_us = now_us + target_interval_us;
         }
 
         // Track late capture intervals (ignoring long Alt-Tab / static desktop pauses > 500ms)
@@ -1788,6 +1808,7 @@ struct CaptureNvencPipeline::Impl {
 
     // --- Capture + Encode MTA Worker Thread ---
     void CaptureWorkerMain(std::promise<bool> startup_promise) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         WinRtApartmentGuard winrt_guard;
 
         bool startup_ok = false;
@@ -1918,18 +1939,27 @@ struct CaptureNvencPipeline::Impl {
             }
 
             if (wait_res == WAIT_OBJECT_0 && frame_pool) {
-                // Drain queued frames, keeping the freshest frame if multiple arrived
-                winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame latest{nullptr};
+                // Collect up to 2 newest queued frames per wake so high-FPS bursts aren't halved
+                std::vector<winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame> queued_frames;
+                queued_frames.reserve(4);
                 uint64_t skipped_stale = 0;
                 try {
                     while (auto next = frame_pool.TryGetNextFrame()) {
-                        if (latest) {
-                            latest.Close();
+                        if (queued_frames.size() >= 2) {
+                            queued_frames.front().Close();
+                            queued_frames.erase(queued_frames.begin());
                             ++skipped_stale;
                         }
-                        latest = std::move(next);
+                        queued_frames.push_back(std::move(next));
                     }
                 } catch (...) {
+                    for (auto& f : queued_frames) {
+                        try {
+                            f.Close();
+                        } catch (...) {
+                        }
+                    }
+                    queued_frames.clear();
                     if (IsDeviceLostHr(d3d_device ? d3d_device->GetDeviceRemovedReason() : S_OK)) {
                         RecoverFromDeviceLost();
                         continue;
@@ -1941,15 +1971,22 @@ struct CaptureNvencPipeline::Impl {
                     telemetry.dropped_frames += skipped_stale;
                 }
 
-                if (latest) {
+                for (size_t i = 0; i < queued_frames.size(); ++i) {
                     bool device_lost = false;
-                    const bool ok = ProcessCapturedFrame(latest, device_lost);
+                    const bool ok = ProcessCapturedFrame(queued_frames[i], device_lost);
                     try {
-                        latest.Close();
+                        queued_frames[i].Close();
                     } catch (...) {
                     }
                     if (!ok && device_lost) {
+                        for (size_t j = i + 1; j < queued_frames.size(); ++j) {
+                            try {
+                                queued_frames[j].Close();
+                            } catch (...) {
+                            }
+                        }
                         RecoverFromDeviceLost();
+                        break;
                     }
                 }
             }
@@ -2046,6 +2083,8 @@ bool CaptureNvencPipeline::Start() {
     impl_->desktop_policy_changed.store(false, std::memory_order_release);
     impl_->target_changed.store(false, std::memory_order_release);
     impl_->capture_item_closed.store(false, std::memory_order_release);
+    impl_->next_capture_pts_us = -1;
+    impl_->last_paced_fps = 0;
     impl_->ClearError();
 
     ResetEvent(impl_->wake_event);

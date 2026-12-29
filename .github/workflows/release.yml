@@ -26,7 +26,19 @@ jobs:
       - name: Configure and build Release
         shell: pwsh
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsVer = ""
+          if (Test-Path $vswhere) {
+            $vsVer = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)
+          }
+          Write-Host "Detected Visual Studio version: $vsVer"
+          if ($vsVer -like "18.*") {
+            cmake -B build -G "Visual Studio 18 2026" -A x64
+          } elseif ($vsVer -like "17.*") {
+            cmake -B build -G "Visual Studio 17 2022" -A x64
+          } else {
+            cmake -B build -A x64
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config Release --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

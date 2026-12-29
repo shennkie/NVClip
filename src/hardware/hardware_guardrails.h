@@ -33,6 +33,11 @@ public:
     static uint64_t ComputeSafeReplayRamMB(uint64_t total_ram_mb, uint64_t available_ram_mb);
     static double ComputeBitrateMBPerMin(int bitrate_mbps);
     static double ComputeFrameBudgetMs(int fps);
+    static int RecommendedBitrateMbps(
+        ResolutionPreset resolution,
+        int fps,
+        int replay_minutes = 5,
+        uint64_t safe_ram_mb = 0);
     static AppConfig ComputeAutoFitConfig(const AppConfig& current, const HardwareProfile& hw);
 
     GuardrailStatus EvaluateConfig(

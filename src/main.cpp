@@ -327,9 +327,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
     callbacks.on_config_changed = [&](const nvclip::AppConfig& updated) {
         bool was_desktop_allowed = false;
+        bool video_changed = false;
+        bool audio_changed = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex);
             was_desktop_allowed = active_config.allow_desktop_capture;
+            video_changed =
+                (active_config.resolution != updated.resolution) ||
+                (active_config.fps != updated.fps) ||
+                (active_config.bitrate_mbps != updated.bitrate_mbps) ||
+                (active_config.nvenc_preset != updated.nvenc_preset) ||
+                (active_config.b_frames != updated.b_frames);
+            audio_changed =
+                (active_config.audio_game_enabled != updated.audio_game_enabled) ||
+                (active_config.audio_voice_enabled != updated.audio_voice_enabled) ||
+                (active_config.audio_mic_enabled != updated.audio_mic_enabled) ||
+                (active_config.voice_device_id != updated.voice_device_id) ||
+                (active_config.mic_device_id != updated.mic_device_id);
             active_config = updated;
         }
         if (!updated.save_folder.empty()) {
@@ -340,6 +354,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         capture.UpdateConfig(updated);
         audio.UpdateConfig(updated);
         muxer.UpdateConfig(updated);
+
+        if ((video_changed || audio_changed) && !muxer.IsManualRecording()) {
+            muxer.ClearBuffer();
+        }
+        if (video_changed && capture.IsRunning()) {
+            capture.RequestForceIdr();
+        }
 
         if (was_desktop_allowed && !updated.allow_desktop_capture) {
             const nvclip::ForegroundGameInfo fg = capture.GetForegroundGame();
@@ -373,6 +394,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         }
         const nvclip::HardwareProfile hw = guardrails.GetLatestProfile();
         nvclip::AppConfig fitted = guardrails.ComputeAutoFitConfig(cfg_copy, hw);
+        const bool video_changed =
+            (cfg_copy.resolution != fitted.resolution) ||
+            (cfg_copy.fps != fitted.fps) ||
+            (cfg_copy.bitrate_mbps != fitted.bitrate_mbps) ||
+            (cfg_copy.nvenc_preset != fitted.nvenc_preset) ||
+            (cfg_copy.b_frames != fitted.b_frames);
         {
             std::lock_guard<std::mutex> lock(state_mutex);
             active_config = fitted;
@@ -382,6 +409,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         capture.UpdateConfig(fitted);
         audio.UpdateConfig(fitted);
         muxer.UpdateConfig(fitted);
+        if (video_changed && !muxer.IsManualRecording()) {
+            muxer.ClearBuffer();
+        }
+        if (video_changed && capture.IsRunning()) {
+            capture.RequestForceIdr();
+        }
         push_snapshot();
     };
 

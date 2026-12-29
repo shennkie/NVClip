@@ -71,6 +71,47 @@ bool TestRamHeadroomAndGuardrails() {
     EXPECT_NEAR(
         nvclip::HardwareGuardrails::ComputeFrameBudgetMs(120), 8.3333, 0.01,
         "120 FPS frame budget should be ~8.33 ms");
+    EXPECT_NEAR(
+        nvclip::HardwareGuardrails::ComputeFrameBudgetMs(144), 6.9444, 0.02,
+        "144 FPS frame budget should be ~6.94 ms");
+    EXPECT_NEAR(
+        nvclip::HardwareGuardrails::ComputeFrameBudgetMs(240), 4.1667, 0.02,
+        "240 FPS frame budget should be ~4.17 ms");
+
+    // RecommendedBitrateMbps: monotonic FPS scaling at 1080p
+    const int br_30 = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::FHD_1080p, 30, 5, 0);
+    const int br_60 = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::FHD_1080p, 60, 5, 0);
+    const int br_120 = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::FHD_1080p, 120, 5, 0);
+    const int br_144 = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::FHD_1080p, 144, 5, 0);
+    const int br_180 = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::FHD_1080p, 180, 5, 0);
+    const int br_240 = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::FHD_1080p, 240, 5, 0);
+    EXPECT_TRUE(
+        br_30 < br_60 && br_60 < br_120 && br_120 < br_144 && br_144 < br_180 && br_180 < br_240,
+        "RecommendedBitrateMbps must increase monotonically across 30 < 60 < 120 < 144 < 180 < 240 FPS at 1080p");
+
+    // RecommendedBitrateMbps: monotonic resolution scaling at 60 FPS
+    const int br_720p = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::HD_720p, 60, 5, 0);
+    const int br_1080p = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::FHD_1080p, 60, 5, 0);
+    const int br_1440p = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::QHD_1440p, 60, 5, 0);
+    const int br_4k = nvclip::HardwareGuardrails::RecommendedBitrateMbps(nvclip::ResolutionPreset::UHD_4K, 60, 5, 0);
+    EXPECT_TRUE(
+        br_720p < br_1080p && br_1080p < br_1440p && br_1440p < br_4k,
+        "RecommendedBitrateMbps must increase across 720p < 1080p < 1440p < 4K at 60 FPS");
+
+    // RecommendedBitrateMbps: RAM-cap reduction when replay_minutes is long and safe_ram_mb is tight
+    const int br_tight_ram = nvclip::HardwareGuardrails::RecommendedBitrateMbps(
+        nvclip::ResolutionPreset::FHD_1080p, 120, 15, 2000);
+    EXPECT_TRUE(
+        br_tight_ram < br_120 && br_tight_ram >= 5,
+        "RecommendedBitrateMbps must reduce bitrate when replay_minutes is long and safe_ram_mb is tight");
+
+    // RecommendedBitrateMbps: clamping to [5, 80]
+    const int br_high_clamp = nvclip::HardwareGuardrails::RecommendedBitrateMbps(
+        nvclip::ResolutionPreset::UHD_4K, 240, 5, 0);
+    const int br_low_clamp = nvclip::HardwareGuardrails::RecommendedBitrateMbps(
+        nvclip::ResolutionPreset::HD_720p, 30, 20, 200);
+    EXPECT_TRUE(br_high_clamp == 80, "RecommendedBitrateMbps should clamp upper bound to 80 Mbps");
+    EXPECT_TRUE(br_low_clamp == 5, "RecommendedBitrateMbps should clamp lower bound to 5 Mbps");
 
     // ComputeAutoFitConfig stays within safe budget
     nvclip::HardwareProfile hw;

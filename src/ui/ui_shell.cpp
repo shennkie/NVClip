@@ -1,4 +1,5 @@
 #include "ui/ui_shell.h"
+#include "hardware/hardware_guardrails.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -205,6 +206,17 @@ const char* ResolutionPresetLabel(ResolutionPreset preset) {
         case ResolutionPreset::FHD_1080p: return "1080p (1920x1080)";
         case ResolutionPreset::HD_720p:   return "720p (1280x720)";
         default:                          return "Match Game";
+    }
+}
+
+const char* ShortResolutionLabel(ResolutionPreset preset) {
+    switch (preset) {
+        case ResolutionPreset::MatchGame: return "Match";
+        case ResolutionPreset::UHD_4K:    return "4K";
+        case ResolutionPreset::QHD_1440p: return "1440p";
+        case ResolutionPreset::FHD_1080p: return "1080p";
+        case ResolutionPreset::HD_720p:   return "720p";
+        default:                          return "Match";
     }
 }
 
@@ -1368,11 +1380,25 @@ struct UiShell::Impl {
         MarkDirty(2);
     }
 
+    void ApplyBitrateGuesstimate(bool apply_ram_cap) {
+        const uint64_t safe_mb = snapshot.guardrails.safe_ram_budget_mb > 0
+            ? snapshot.guardrails.safe_ram_budget_mb
+            : snapshot.hardware.safe_replay_ram_mb;
+        working_config.bitrate_mbps = HardwareGuardrails::RecommendedBitrateMbps(
+            working_config.resolution,
+            working_config.fps,
+            working_config.replay_minutes,
+            apply_ram_cap ? safe_mb : 0);
+    }
+
     void CommitConfigChange() {
         if (callbacks.on_config_changed) {
             callbacks.on_config_changed(working_config);
         }
-        MarkDirty(2);
+        toast_message = "Settings applied & refreshed";
+        toast_is_error = false;
+        toast_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        MarkDirty(4);
     }
 
     void ProcessPendingUpdates() {
@@ -1514,8 +1540,45 @@ struct UiShell::Impl {
             ImGui::TextColored(state_col, "%s", state_text.c_str());
         }
 
-        // Right: Overall Health summary (wraps cleanly if line is narrow)
+        // Right: Active Settings badge + Live FPS + Overall Health summary (wraps cleanly)
         {
+            char cfg_badge[96]{};
+            std::snprintf(
+                cfg_badge,
+                sizeof(cfg_badge),
+                "%s | %d FPS | %d Mbps | %dm",
+                ShortResolutionLabel(working_config.resolution),
+                working_config.fps,
+                working_config.bitrate_mbps,
+                working_config.replay_minutes);
+
+            const float cfg_badge_w = ImGui::CalcTextSize(cfg_badge).x + 18.0f * dpi_scale;
+            if (ImGui::GetContentRegionAvail().x >= cfg_badge_w + 16.0f * dpi_scale) {
+                ImGui::SameLine(0.0f, 16.0f * dpi_scale);
+            }
+            ImGui::PushStyleColor(ImGuiCol_Button, kColBgCard);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColBgCard);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, kColBgCard);
+            ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+            ImGui::SmallButton(cfg_badge);
+            ImGui::PopStyleColor(4);
+
+            if (snapshot.telemetry.is_capturing) {
+                char live_fps_buf[48]{};
+                std::snprintf(
+                    live_fps_buf,
+                    sizeof(live_fps_buf),
+                    "Live: %.0f FPS",
+                    snapshot.telemetry.current_fps);
+                const float live_w = ImGui::CalcTextSize(live_fps_buf).x + 14.0f * dpi_scale;
+                if (ImGui::GetContentRegionAvail().x >= live_w) {
+                    ImGui::SameLine(0.0f, 8.0f * dpi_scale);
+                }
+                const bool fps_healthy =
+                    snapshot.telemetry.current_fps >= static_cast<double>(working_config.fps) * 0.85;
+                ImGui::TextColored(fps_healthy ? kColNvGreen : kColAmber, "%s", live_fps_buf);
+            }
+
             HealthLevel level = snapshot.guardrails.level;
             if (snapshot.alert.active &&
                 static_cast<int>(snapshot.alert.severity) > static_cast<int>(level)) {
@@ -1872,6 +1935,7 @@ struct UiShell::Impl {
             if (ImGui::Button("Back / Close Settings", ImVec2(back_w, 32.0f * dpi_scale))) {
                 settings_open = false;
                 rebinding_hotkey = false;
+                slider_editing = false;
                 MarkDirty(2);
             }
             ImGui::PopStyleColor(4);
@@ -1909,11 +1973,19 @@ struct UiShell::Impl {
         DrawSettingNote(
             "One click picks safe quality and replay length so your games stay smooth and your PC doesn't run out of memory.");
 
-        // Color-coded Replay Timer slider
+        // Compute live memory/bitrate status from working_config so dragging updates immediately
+        const double est_mb = static_cast<double>(working_config.replay_minutes) *
+                              HardwareGuardrails::ComputeBitrateMBPerMin(working_config.bitrate_mbps);
+        const uint64_t safe_mb = snapshot.guardrails.safe_ram_budget_mb > 0
+            ? snapshot.guardrails.safe_ram_budget_mb
+            : snapshot.hardware.safe_replay_ram_mb;
+        const bool live_exceeds_ram = (safe_mb > 0 && est_mb > static_cast<double>(safe_mb));
+        const bool live_amber_ram = (safe_mb > 0 && est_mb > static_cast<double>(safe_mb) * 0.75);
+
         ImVec4 ram_col = kColNvGreen;
-        if (snapshot.guardrails.ram_exceeds_safe_budget) {
+        if (live_exceeds_ram) {
             ram_col = kColRed;
-        } else if (snapshot.guardrails.ram_in_amber_zone) {
+        } else if (live_amber_ram) {
             ram_col = kColAmber;
         }
 
@@ -1921,27 +1993,38 @@ struct UiShell::Impl {
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::PushStyleColor(ImGuiCol_SliderGrab, ram_col);
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ram_col);
-        ImGui::SliderInt("##ReplayMinutes", &working_config.replay_minutes, kMinReplayMinutes, kMaxReplayMinutes, "%d min");
+        if (ImGui::SliderInt("##ReplayMinutes", &working_config.replay_minutes, kMinReplayMinutes, kMaxReplayMinutes, "%d min")) {
+            ApplyBitrateGuesstimate(true);
+        }
         ImGui::PopStyleColor(2);
         if (ImGui::IsItemActive()) {
             slider_editing = true;
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) {
-            slider_editing = false;
+            ApplyBitrateGuesstimate(true);
             CommitConfigChange();
+        }
+        if (ImGui::IsItemDeactivated()) {
+            slider_editing = false;
         }
 
         // Live estimated MB/GB readout vs safe RAM budget
-        const double est_mb = static_cast<double>(working_config.replay_minutes) *
-                              (static_cast<double>(working_config.bitrate_mbps) * 7.5);
-        const uint64_t safe_mb = snapshot.guardrails.safe_ram_budget_mb > 0
-            ? snapshot.guardrails.safe_ram_budget_mb
-            : snapshot.hardware.safe_replay_ram_mb;
+        const double live_est_mb = static_cast<double>(working_config.replay_minutes) *
+                                   (static_cast<double>(working_config.bitrate_mbps) * 7.5);
+        ImVec4 live_ram_col = kColNvGreen;
+        if (safe_mb > 0 && live_est_mb > static_cast<double>(safe_mb)) {
+            live_ram_col = kColRed;
+        } else if (safe_mb > 0 && live_est_mb > static_cast<double>(safe_mb) * 0.75) {
+            live_ram_col = kColAmber;
+        }
         ImGui::TextColored(
-            ram_col,
+            live_ram_col,
             "Estimated RAM: %s / %s safe limit",
-            FormatMegabytesHuman(est_mb).c_str(),
+            FormatMegabytesHuman(live_est_mb).c_str(),
             FormatMegabytesHuman(static_cast<double>(safe_mb)).c_str());
+        ImGui::TextColored(
+            kColTextMuted,
+            "(Higher FPS, resolution, and replay length use more RAM)");
         DrawSettingNote(
             "How many past minutes Instant Replay keeps ready in memory. Longer clips use more RAM, with no drive writes until you press Save.");
 
@@ -1960,6 +2043,7 @@ struct UiShell::Impl {
                 const bool selected = (working_config.resolution == item);
                 if (ImGui::Selectable(ResolutionPresetLabel(item), selected)) {
                     working_config.resolution = item;
+                    ApplyBitrateGuesstimate(false);
                     CommitConfigChange();
                 }
                 if (selected) {
@@ -1971,15 +2055,30 @@ struct UiShell::Impl {
         DrawSettingNote(
             "How sharp your saved videos are. 'Match Game' records at your game's exact size; lower choices make smaller files.");
 
-        // FPS selector (30 / 60 / 120)
+        // 30-240 FPS slider + compact quick-tap preset pills
         ImGui::Text("Frame Rate (FPS)");
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderInt("##FpsSlider", &working_config.fps, 30, 240, "%d FPS")) {
+            ApplyBitrateGuesstimate(false);
+        }
+        if (ImGui::IsItemActive()) {
+            slider_editing = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            ApplyBitrateGuesstimate(false);
+            CommitConfigChange();
+        }
+        if (ImGui::IsItemDeactivated()) {
+            slider_editing = false;
+        }
         {
-            const int fps_options[3] = {30, 60, 120};
+            const int fps_options[6] = {30, 60, 120, 144, 180, 240};
             const float avail_w = ImGui::GetContentRegionAvail().x;
             const float spacing = ImGui::GetStyle().ItemSpacing.x;
-            const float each_w = (avail_w - spacing * 2.0f) / 3.0f;
-            for (int i = 0; i < 3; ++i) {
-                if (i > 0) {
+            const int per_row = (avail_w >= 6.0f * (52.0f * dpi_scale) + 5.0f * spacing) ? 6 : 3;
+            const float each_w = std::max(44.0f * dpi_scale, (avail_w - spacing * static_cast<float>(per_row - 1)) / static_cast<float>(per_row));
+            for (int i = 0; i < 6; ++i) {
+                if ((i % per_row) != 0) {
                     ImGui::SameLine();
                 }
                 const int fps_val = fps_options[i];
@@ -1989,26 +2088,35 @@ struct UiShell::Impl {
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColNvGreenHover);
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.06f, 0.07f, 1.0f));
                 }
-                const std::string lbl = std::to_string(fps_val) + " FPS";
+                const std::string lbl = std::to_string(fps_val);
+                ImGui::PushID(fps_val);
                 if (ImGui::Button(lbl.c_str(), ImVec2(each_w, 0.0f))) {
                     if (working_config.fps != fps_val) {
                         working_config.fps = fps_val;
+                        ApplyBitrateGuesstimate(false);
                         CommitConfigChange();
                     }
                 }
+                ImGui::PopID();
                 if (active) {
                     ImGui::PopStyleColor(3);
                 }
             }
         }
+        ImGui::TextColored(
+            kColTextMuted,
+            "Frame budget: %.1f ms per frame",
+            HardwareGuardrails::ComputeFrameBudgetMs(working_config.fps));
         DrawSettingNote(
-            "How smooth motion looks in your clips. 60 FPS is great for most games; 120 FPS is extra smooth for fast action and slow-motion.");
+            "How smooth motion looks in your clips. 60 FPS is great for most games; 120-240 FPS is extra smooth for fast action and slow-motion.");
 
-        // Quality / Bitrate slider (color-coded)
+        // Quality / Bitrate slider (color-coded) + live guesstimate readout
+        const double post_est_mb = static_cast<double>(working_config.replay_minutes) *
+                                   (static_cast<double>(working_config.bitrate_mbps) * 7.5);
         ImVec4 bitrate_col = kColNvGreen;
-        if (snapshot.guardrails.ram_exceeds_safe_budget || working_config.bitrate_mbps >= 60) {
+        if ((safe_mb > 0 && post_est_mb > static_cast<double>(safe_mb)) || working_config.bitrate_mbps >= 60) {
             bitrate_col = kColRed;
-        } else if (snapshot.guardrails.ram_in_amber_zone || working_config.bitrate_mbps >= 40) {
+        } else if ((safe_mb > 0 && post_est_mb > static_cast<double>(safe_mb) * 0.75) || working_config.bitrate_mbps >= 40) {
             bitrate_col = kColAmber;
         }
         ImGui::Text("Video Quality (Bitrate)");
@@ -2021,13 +2129,29 @@ struct UiShell::Impl {
             slider_editing = true;
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) {
-            slider_editing = false;
             CommitConfigChange();
+        }
+        if (ImGui::IsItemDeactivated()) {
+            slider_editing = false;
         }
         ImGui::TextColored(
             kColTextMuted,
             "Uses ~%.0f MB per minute of video",
-            static_cast<double>(working_config.bitrate_mbps) * 7.5);
+            HardwareGuardrails::ComputeBitrateMBPerMin(working_config.bitrate_mbps));
+        {
+            const int rec_mbps = HardwareGuardrails::RecommendedBitrateMbps(
+                working_config.resolution,
+                working_config.fps,
+                working_config.replay_minutes,
+                0);
+            ImGui::TextColored(
+                kColNvGreen,
+                "Guesstimate for %s / %d FPS / %d min: %d Mbps (you can drag to override)",
+                ShortResolutionLabel(working_config.resolution),
+                working_config.fps,
+                working_config.replay_minutes,
+                rec_mbps);
+        }
         DrawSettingNote(
             "How crisp and detailed the picture looks. Higher numbers look sharper during fast motion, but take up more space.");
 
@@ -2693,18 +2817,72 @@ struct UiShell::Impl {
             }
             ImGui::EndGroup();
 
-            // Bottom Row: Full-width evenly spaced action buttons BELOW thumbnail
+            // Bottom Row: 3 fixed equal-width columns (Play, Folder, Delete / Delete?)
             ImGui::Spacing();
             {
                 const float row_w = ImGui::GetContentRegionAvail().x;
                 const float sp_x = ImGui::GetStyle().ItemSpacing.x;
                 const float act_h = std::max(30.0f * dpi_scale, ImGui::GetFrameHeight() * 1.05f);
+                const float third_w = std::max(44.0f, (row_w - sp_x * 2.0f) / 3.0f);
+                const ImVec4 dark_fg(0.05f, 0.06f, 0.07f, 1.0f);
 
-                if (pending_delete_clip_id == clip.id) {
-                    const float half_w = std::max(60.0f, (row_w - sp_x) * 0.5f);
+                if (playing_this) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, kColNvGreen);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColNvGreenHover);
+                }
+                if (IconTextButton(
+                        "##CardPlay",
+                        DrawIconPlay,
+                        "Play",
+                        ImVec2(third_w, act_h),
+                        dpi_scale,
+                        "Watch clip with slow-motion & frame step",
+                        playing_this ? dark_fg : kColText)) {
+                    OpenClipInPlayer(clip);
+                }
+                if (playing_this) {
+                    ImGui::PopStyleColor(2);
+                }
+
+                ImGui::SameLine();
+                if (IconTextButton(
+                        "##CardFolder",
+                        DrawIconFolder,
+                        "Folder",
+                        ImVec2(third_w, act_h),
+                        dpi_scale,
+                        "Show clip in File Explorer",
+                        kColText)) {
+                    const std::wstring wfile = Utf8ToWide(clip.file_path);
+                    if (!wfile.empty() && GetFileAttributesW(wfile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        const std::wstring args = L"/select,\"" + wfile + L"\"";
+                        ShellExecuteW(hwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+                    } else if (!working_config.save_folder.empty()) {
+                        const std::wstring wdir = Utf8ToWide(working_config.save_folder);
+                        ShellExecuteW(hwnd, L"explore", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                }
+
+                ImGui::SameLine();
+                const bool armed_delete = (pending_delete_clip_id == clip.id);
+                if (armed_delete) {
                     ImGui::PushStyleColor(ImGuiCol_Button, kColRed);
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.35f, 0.37f, 1.0f));
-                    if (ImGui::Button("Confirm Delete", ImVec2(half_w, act_h))) {
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.75f, 0.18f, 0.20f, 1.0f));
+                }
+                const bool del_clicked = IconTextButton(
+                    "##CardDelete",
+                    DrawIconTrash,
+                    armed_delete ? "Delete?" : "Delete",
+                    ImVec2(third_w, act_h),
+                    dpi_scale,
+                    armed_delete ? "Click again to delete permanently" : "Delete clip from disk",
+                    armed_delete ? kColText : kColRed);
+                if (armed_delete) {
+                    ImGui::PopStyleColor(3);
+                }
+                if (del_clicked) {
+                    if (armed_delete) {
                         if (player_open && player_clip_id == clip.id) {
                             ClosePlayer();
                         }
@@ -2712,65 +2890,14 @@ struct UiShell::Impl {
                         if (callbacks.on_delete_clip) {
                             callbacks.on_delete_clip(clip.id);
                         }
-                    }
-                    ImGui::PopStyleColor(2);
-                    ImGui::SameLine();
-                    if (ImGui::Button("Cancel", ImVec2(half_w, act_h))) {
-                        pending_delete_clip_id.clear();
-                    }
-                } else {
-                    const float third_w = std::max(44.0f, (row_w - sp_x * 2.0f) / 3.0f);
-                    const ImVec4 dark_fg(0.05f, 0.06f, 0.07f, 1.0f);
-
-                    if (playing_this) {
-                        ImGui::PushStyleColor(ImGuiCol_Button, kColNvGreen);
-                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColNvGreenHover);
-                    }
-                    if (IconTextButton(
-                            "##CardPlay",
-                            DrawIconPlay,
-                            "Play",
-                            ImVec2(third_w, act_h),
-                            dpi_scale,
-                            "Watch clip with slow-motion & frame step",
-                            playing_this ? dark_fg : kColText)) {
-                        OpenClipInPlayer(clip);
-                    }
-                    if (playing_this) {
-                        ImGui::PopStyleColor(2);
-                    }
-
-                    ImGui::SameLine();
-                    if (IconTextButton(
-                            "##CardFolder",
-                            DrawIconFolder,
-                            "Folder",
-                            ImVec2(third_w, act_h),
-                            dpi_scale,
-                            "Show clip in File Explorer",
-                            kColText)) {
-                        const std::wstring wfile = Utf8ToWide(clip.file_path);
-                        if (!wfile.empty() && GetFileAttributesW(wfile.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                            const std::wstring args = L"/select,\"" + wfile + L"\"";
-                            ShellExecuteW(hwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
-                        } else if (!working_config.save_folder.empty()) {
-                            const std::wstring wdir = Utf8ToWide(working_config.save_folder);
-                            ShellExecuteW(hwnd, L"explore", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                        }
-                    }
-
-                    ImGui::SameLine();
-                    if (IconTextButton(
-                            "##CardDelete",
-                            DrawIconTrash,
-                            "Delete",
-                            ImVec2(third_w, act_h),
-                            dpi_scale,
-                            "Delete clip from disk",
-                            kColRed)) {
+                    } else {
                         pending_delete_clip_id = clip.id;
                         pending_delete_deadline = now + std::chrono::seconds(4);
                     }
+                } else if (armed_delete &&
+                           ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+                           !ImGui::IsItemHovered()) {
+                    pending_delete_clip_id.clear();
                 }
             }
 
@@ -2917,6 +3044,7 @@ struct UiShell::Impl {
 
         if (settings_open && !rebinding_hotkey && msg == WM_KEYDOWN && wParam == VK_ESCAPE) {
             settings_open = false;
+            slider_editing = false;
             MarkDirty(2);
             return 0;
         }
@@ -3466,9 +3594,7 @@ AppConfig UiShell::LoadConfig() {
         }
 
         get_int("fps", cfg.fps);
-        if (cfg.fps != 30 && cfg.fps != 60 && cfg.fps != 120) {
-            cfg.fps = 60;
-        }
+        cfg.fps = std::clamp(cfg.fps, 30, 240);
 
         get_int("bitrate_mbps", cfg.bitrate_mbps);
         cfg.bitrate_mbps = std::clamp(cfg.bitrate_mbps, 5, 120);

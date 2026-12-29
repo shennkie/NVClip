@@ -666,18 +666,54 @@ double HardwareGuardrails::ComputeFrameBudgetMs(int fps) {
     return 1000.0 / static_cast<double>(fps);
 }
 
+int HardwareGuardrails::RecommendedBitrateMbps(
+    ResolutionPreset resolution,
+    int fps,
+    int replay_minutes,
+    uint64_t safe_ram_mb) {
+    const int clamped_fps = std::clamp(fps, 30, 240);
+
+    double base = 24.0;
+    switch (resolution) {
+        case ResolutionPreset::HD_720p:
+            base = 10.0;
+            break;
+        case ResolutionPreset::FHD_1080p:
+            base = 18.0;
+            break;
+        case ResolutionPreset::QHD_1440p:
+            base = 28.0;
+            break;
+        case ResolutionPreset::UHD_4K:
+            base = 45.0;
+            break;
+        case ResolutionPreset::MatchGame:
+        default:
+            base = 24.0;
+            break;
+    }
+
+    const double mult = std::pow(static_cast<double>(clamped_fps) / 60.0, 0.70);
+    double rec = base * mult;
+
+    if (replay_minutes > 0 && safe_ram_mb > 0) {
+        const double ram_cap_mbps =
+            (static_cast<double>(safe_ram_mb) * 0.70) /
+            (static_cast<double>(replay_minutes) * 7.5);
+        rec = std::min(rec, ram_cap_mbps);
+    }
+
+    return std::clamp(static_cast<int>(std::lround(rec)), 5, 80);
+}
+
 AppConfig HardwareGuardrails::ComputeAutoFitConfig(const AppConfig& current, const HardwareProfile& hw) {
     AppConfig fitted = current;
 
     fitted.replay_minutes = std::clamp(fitted.replay_minutes, kMinReplayMinutes, kMaxReplayMinutes);
     if (fitted.fps <= 0) {
         fitted.fps = 60;
-    } else if (fitted.fps <= 30) {
-        fitted.fps = 30;
-    } else if (fitted.fps <= 60) {
-        fitted.fps = 60;
     } else {
-        fitted.fps = 120;
+        fitted.fps = std::clamp(fitted.fps, 30, 240);
     }
 
     if (fitted.bitrate_mbps < 5) {
@@ -709,7 +745,9 @@ AppConfig HardwareGuardrails::ComputeAutoFitConfig(const AppConfig& current, con
         }
     }
 
-    if (fitted.fps >= 120 && static_cast<int>(fitted.nvenc_preset) > static_cast<int>(NvencPreset::P3)) {
+    if (fitted.fps >= 144 && static_cast<int>(fitted.nvenc_preset) > static_cast<int>(NvencPreset::P2)) {
+        fitted.nvenc_preset = NvencPreset::P2;
+    } else if (fitted.fps >= 120 && static_cast<int>(fitted.nvenc_preset) > static_cast<int>(NvencPreset::P3)) {
         fitted.nvenc_preset = NvencPreset::P3;
     }
     if (fitted.resolution == ResolutionPreset::UHD_4K &&
