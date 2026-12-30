@@ -1,5 +1,8 @@
 # NVClip
 
+> **Download:** [**Download NVClip-Setup.exe (Latest Windows Installer)**](https://github.com/shennkie/NVClip/releases/latest/download/NVClip-Setup.exe)  
+> Do **not** click the green **Code → Download ZIP** button — that only downloads raw source code, not the app installer. You can also browse all releases at [Releases](https://github.com/shennkie/NVClip/releases/latest).
+
 **NVClip** is a lightweight, standalone Windows gameplay recorder built specifically for **NVIDIA RTX 40 and RTX 50 series GPUs**. It records high-quality AV1 video and separate game, voice chat, and microphone audio tracks with zero game hooks, zero DLL injection, and zero in-game overlays.
 
 ## System Requirements
