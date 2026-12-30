@@ -2455,6 +2455,30 @@ struct UiShell::Impl {
         DrawSettingNote(
             "The key you press mid-game to instantly save the last few minutes of gameplay.");
 
+        ImGui::Spacing();
+        ImGui::TextColored(kColTextMuted, "UPDATES");
+        ImGui::Separator();
+        ImGui::Text("Installed version: v%s", kAppVersion);
+
+        ImGui::PushStyleColor(ImGuiCol_Button, kColNvGreen);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColNvGreenHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, kColNvGreenActive);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.06f, 0.07f, 1.0f));
+        if (ImGui::Button("Download Latest Update (NVClip-Setup.exe)", ImVec2(-1.0f, 34.0f * dpi_scale))) {
+            ShellExecuteW(hwnd, L"open", kLatestInstallerUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            toast_message = "Opened latest NVClip-Setup.exe download in your browser.";
+            toast_is_error = false;
+            toast_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            MarkDirty(2);
+        }
+        ImGui::PopStyleColor(4);
+
+        if (ImGui::Button("View Releases on GitHub", ImVec2(-1.0f, 30.0f * dpi_scale))) {
+            ShellExecuteW(hwnd, L"open", kLatestReleasePageUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        DrawSettingNote(
+            "Downloads the newest NVClip installer straight from GitHub. Run it to update without losing your clips or settings.");
+
         ImGui::EndChild();
 
         ImGui::EndChild();

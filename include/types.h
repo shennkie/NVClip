@@ -23,6 +23,12 @@ namespace nvclip {
 inline constexpr wchar_t kSingleInstanceMutex[] = L"Global\\NVClip_SingleInstance";
 inline constexpr wchar_t kMainWindowClassName[] = L"NVClipMainWindowClass";
 
+inline constexpr const char* kAppVersion = "1.0.2";
+inline constexpr wchar_t kLatestInstallerUrl[] =
+    L"https://github.com/shennkie/NVClip/releases/latest/download/NVClip-Setup.exe";
+inline constexpr wchar_t kLatestReleasePageUrl[] =
+    L"https://github.com/shennkie/NVClip/releases/latest";
+
 inline constexpr int kMinReplayMinutes = 1;
 inline constexpr int kMaxReplayMinutes = 20;
 inline constexpr uint64_t kOsRamReserveMB = 2048;

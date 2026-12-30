@@ -3,7 +3,7 @@
 ; Or from installer\ directory: ISCC.exe setup.iss
 
 #define MyAppName "NVClip"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "NVClip"
 #define MyAppExeName "NVClip.exe"
 
