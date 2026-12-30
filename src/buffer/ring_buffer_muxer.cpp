@@ -1166,6 +1166,8 @@ struct RingBufferMuxer::Impl {
             }
 
             SaveResult res = ExecuteInstantReplayJob(job);
+            job.packets.clear();
+            job.packets.shrink_to_fit();
             if (job.callback) {
                 job.callback(res);
             }
@@ -1350,6 +1352,16 @@ void RingBufferMuxer::ClearBuffer() {
 void RingBufferMuxer::TriggerInstantReplaySave(const std::string& game_name, uint64_t dropped_frames) {
     impl_->StartSaveWorkerIfNeeded();
 
+    std::string save_folder;
+    {
+        std::lock_guard<std::mutex> lock(impl_->buffer_mutex_);
+        save_folder = impl_->config_.save_folder;
+    }
+
+    const std::filesystem::path save_dir = ResolveSaveDirectory(save_folder);
+    const bool has_disk_space =
+        (GetFreeDiskSpaceBytes(WideToUtf8(save_dir.wstring())) >= kMinReplayFreeDiskBytes);
+
     SaveJob job;
     job.game_name = game_name.empty() ? "Clip" : game_name;
     job.dropped_frames = dropped_frames;
@@ -1361,13 +1373,29 @@ void RingBufferMuxer::TriggerInstantReplaySave(const std::string& game_name, uin
         job.audio_info = impl_->audio_info_;
         job.callback = impl_->on_save_complete_;
 
-        size_t total_packets = 0;
-        for (const auto& gop : impl_->gops_) {
-            total_packets += gop.packets.size();
-        }
-        job.packets.reserve(total_packets);
-        for (const auto& gop : impl_->gops_) {
-            job.packets.insert(job.packets.end(), gop.packets.begin(), gop.packets.end());
+        if (!impl_->gops_.empty()) {
+            size_t total_packets = 0;
+            for (const auto& gop : impl_->gops_) {
+                total_packets += gop.packets.size();
+            }
+            job.packets.reserve(total_packets);
+
+            if (has_disk_space) {
+                for (auto& gop : impl_->gops_) {
+                    for (auto& pkt : gop.packets) {
+                        job.packets.push_back(std::move(pkt));
+                    }
+                }
+                impl_->gops_.clear();
+                impl_->pending_pre_keyframe_audio_.clear();
+                impl_->pending_audio_bytes_ = 0;
+                impl_->buffered_bytes_ = 0;
+            } else {
+                // Keep the buffered footage safe in RAM if disk space is insufficient.
+                for (const auto& gop : impl_->gops_) {
+                    job.packets.insert(job.packets.end(), gop.packets.begin(), gop.packets.end());
+                }
+            }
         }
     }
 

@@ -50,6 +50,12 @@ constexpr int kSaveHotkeyId = 1;
 constexpr UINT kMsgSnapshotUpdated = WM_APP + 101;
 constexpr UINT kMsgClipSaved = WM_APP + 102;
 constexpr UINT kMsgMpvClicked = WM_APP + 103;
+constexpr UINT kMsgTrayIcon = WM_APP + 104;
+
+constexpr UINT kTrayIconId = 1;
+constexpr UINT_PTR kMenuOpenId = 4001;
+constexpr UINT_PTR kMenuSaveReplayId = 4002;
+constexpr UINT_PTR kMenuExitId = 4003;
 
 constexpr wchar_t kMpvHostClassName[] = L"NVClipMpvHostWindowClass";
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
@@ -746,6 +752,11 @@ struct UiShell::Impl {
     bool initialized = false;
     bool shutting_down = false;
 
+    bool tray_icon_added = false;
+    bool tray_balloon_shown = false;
+    bool allow_real_close = false;
+    UINT msg_taskbar_created = 0;
+
     float dpi_scale = 1.0f;
     float base_font_dpi_scale = 1.0f;
 
@@ -982,6 +993,117 @@ struct UiShell::Impl {
         if (hwnd && hotkey_registered) {
             UnregisterHotKey(hwnd, kSaveHotkeyId);
             hotkey_registered = false;
+        }
+    }
+
+    void AddTrayIcon() {
+        if (!hwnd || tray_icon_added) {
+            return;
+        }
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(NOTIFYICONDATAW);
+        nid.hWnd = hwnd;
+        nid.uID = kTrayIconId;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = kMsgTrayIcon;
+        nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        wcsncpy_s(nid.szTip, L"NVClip", _TRUNCATE);
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+            tray_icon_added = true;
+        }
+    }
+
+    void RemoveTrayIcon() {
+        if (!tray_icon_added || !hwnd) {
+            return;
+        }
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(NOTIFYICONDATAW);
+        nid.hWnd = hwnd;
+        nid.uID = kTrayIconId;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        tray_icon_added = false;
+    }
+
+    void HideToTray() {
+        UpdateMpvChildWindow(MpvRect{});
+        if (hwnd) {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        if (!tray_balloon_shown && tray_icon_added && hwnd) {
+            NOTIFYICONDATAW nid{};
+            nid.cbSize = sizeof(NOTIFYICONDATAW);
+            nid.hWnd = hwnd;
+            nid.uID = kTrayIconId;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO;
+            wcsncpy_s(nid.szInfoTitle, L"NVClip", _TRUNCATE);
+            wcsncpy_s(
+                nid.szInfo,
+                L"Still running in the system tray. Double-click the icon to reopen, or right-click to exit.",
+                _TRUNCATE);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            tray_balloon_shown = true;
+        }
+    }
+
+    void RestoreFromTray() {
+        if (!hwnd) {
+            return;
+        }
+        ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(hwnd);
+        MarkDirty(3);
+    }
+
+    void ShowTrayContextMenu() {
+        if (!hwnd) {
+            return;
+        }
+        HMENU menu = CreatePopupMenu();
+        if (!menu) {
+            return;
+        }
+
+        AppendMenuW(menu, MF_STRING, kMenuOpenId, L"Open NVClip");
+        SetMenuDefaultItem(menu, static_cast<UINT>(kMenuOpenId), FALSE);
+
+        const std::wstring save_label = Utf8ToWide(
+            "Save Replay (" +
+            FormatHotkeyText(working_config.hotkey_vk, working_config.hotkey_modifiers) +
+            ")");
+        UINT save_flags = MF_STRING;
+        if (!snapshot.hardware.hardware_eligible) {
+            save_flags |= MF_GRAYED;
+        }
+        AppendMenuW(menu, save_flags, kMenuSaveReplayId, save_label.c_str());
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuExitId, L"Exit NVClip");
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        SetForegroundWindow(hwnd);
+        const UINT cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            nullptr);
+        DestroyMenu(menu);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+
+        if (cmd == kMenuOpenId) {
+            RestoreFromTray();
+        } else if (cmd == kMenuSaveReplayId) {
+            if (snapshot.hardware.hardware_eligible && callbacks.on_save_instant_replay) {
+                callbacks.on_save_instant_replay();
+            }
+        } else if (cmd == kMenuExitId) {
+            allow_real_close = true;
+            DestroyWindow(hwnd);
         }
     }
 
@@ -3019,6 +3141,12 @@ struct UiShell::Impl {
     }
 
     LRESULT HandleMessage(HWND target_hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg_taskbar_created != 0 && msg == msg_taskbar_created) {
+            tray_icon_added = false;
+            AddTrayIcon();
+            return 0;
+        }
+
         if (rebinding_hotkey && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
             const uint32_t vk = static_cast<uint32_t>(wParam);
             if (vk == VK_ESCAPE) {
@@ -3118,17 +3246,29 @@ struct UiShell::Impl {
                 MarkDirty(2);
                 return 0;
 
+            case kMsgTrayIcon: {
+                const UINT tray_evt = LOWORD(lParam);
+                if (tray_evt == WM_LBUTTONUP || tray_evt == WM_LBUTTONDBLCLK) {
+                    RestoreFromTray();
+                } else if (tray_evt == WM_RBUTTONUP || tray_evt == WM_CONTEXTMENU) {
+                    ShowTrayContextMenu();
+                }
+                return 0;
+            }
+
             case WM_TIMER:
                 if (wParam == kUiTimerId) {
                     if (player_open && !player_paused) {
                         SyncMpvStatus();
                     }
+                    const bool visible = IsWindowVisible(target_hwnd) && !IsIconic(target_hwnd);
                     const bool active_view =
-                        (snapshot.recording_state == RecordingState::ReplayActive) ||
-                        (snapshot.recording_state == RecordingState::ManualRecording) ||
-                        (player_open && !player_paused) ||
-                        !toast_message.empty() ||
-                        !pending_delete_clip_id.empty();
+                        visible &&
+                        ((snapshot.recording_state == RecordingState::ReplayActive) ||
+                         (snapshot.recording_state == RecordingState::ManualRecording) ||
+                         (player_open && !player_paused) ||
+                         !toast_message.empty() ||
+                         !pending_delete_clip_id.empty());
                     if (active_view) {
                         MarkDirty(1);
                     }
@@ -3186,7 +3326,21 @@ struct UiShell::Impl {
                 return 0;
             }
 
+            case WM_QUERYENDSESSION:
+                return TRUE;
+
+            case WM_ENDSESSION:
+                if (wParam) {
+                    allow_real_close = true;
+                    RemoveTrayIcon();
+                }
+                return 0;
+
             case WM_CLOSE:
+                if (!allow_real_close) {
+                    HideToTray();
+                    return 0;
+                }
                 DestroyWindow(target_hwnd);
                 return 0;
 
@@ -3393,8 +3547,11 @@ bool UiShell::Initialize(HINSTANCE hInstance, const AppConfig& initial_config, U
     // 250 ms timer for live status / buffer / playback readout when active
     SetTimer(main_hwnd, kUiTimerId, kUiTimerIntervalMs, nullptr);
 
+    impl_->msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+
     ShowWindow(main_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(main_hwnd);
+    impl_->AddTrayIcon();
 
     impl_->initialized = true;
     impl_->MarkDirty(3);
@@ -3435,7 +3592,7 @@ void UiShell::RunMessageLoop() {
         }
 
         if (impl_->frames_to_render > 0) {
-            if (!IsIconic(impl_->hwnd)) {
+            if (!IsIconic(impl_->hwnd) && IsWindowVisible(impl_->hwnd)) {
                 impl_->RenderFrame();
             }
             --impl_->frames_to_render;
@@ -3477,7 +3634,8 @@ void UiShell::Shutdown() {
     // 5. Release D3D11 resources
     impl_->CleanupDeviceD3D();
 
-    // 6. Unregister global hotkey, stop timer, destroy main HWND
+    // 6. Remove system tray icon, unregister global hotkey, stop timer, destroy main HWND
+    impl_->RemoveTrayIcon();
     if (impl_->hwnd) {
         KillTimer(impl_->hwnd, kUiTimerId);
         impl_->UnregisterSaveHotkey();

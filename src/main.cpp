@@ -277,6 +277,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         const std::string game_name = fg.connected && !fg.exe_name.empty() ? fg.exe_name : "Desktop";
         const nvclip::RuntimeTelemetry tel = capture.GetVideoTelemetry();
         muxer.TriggerInstantReplaySave(game_name, tel.dropped_frames);
+        if (capture.IsRunning()) {
+            capture.RequestForceIdr();
+        }
+        push_snapshot();
     };
 
     callbacks.on_toggle_manual_record = [&]() {

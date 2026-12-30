@@ -1,6 +1,10 @@
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -442,6 +446,111 @@ bool TestBottleneckAlertHysteresis() {
     return g_failed_checks == before;
 }
 
+bool TestInstantReplaySaveClearsRam() {
+    std::cout << "[TEST 5] RingBufferMuxer Instant Replay save clears RAM buffer\n";
+    const int before = g_failed_checks;
+
+    const std::filesystem::path temp_dir =
+        std::filesystem::temp_directory_path() / "nvclip_test_f10_clear";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    std::mutex cb_mutex;
+    std::condition_variable cb_cv;
+    bool callback_fired = false;
+
+    nvclip::RingBufferMuxer muxer;
+    nvclip::AppConfig cfg;
+    cfg.replay_minutes = 5;
+    cfg.instant_replay_enabled = true;
+    cfg.save_folder = nvclip::WideToUtf8(temp_dir.wstring());
+
+    EXPECT_TRUE(
+        muxer.Initialize(cfg, [&](const nvclip::SaveResult& /*res*/) {
+            {
+                std::lock_guard<std::mutex> lock(cb_mutex);
+                callback_fired = true;
+            }
+            cb_cv.notify_one();
+        }),
+        "RingBufferMuxer::Initialize should succeed for F10 clear test");
+
+    muxer.SetDynamicRamCapBytes(4ULL * 1024ULL * 1024ULL);
+
+    nvclip::VideoStreamInfo vinfo;
+    vinfo.width = 1280;
+    vinfo.height = 720;
+    vinfo.fps = 60;
+    vinfo.bitrate_kbps = 10000;
+    muxer.UpdateVideoStreamInfo(vinfo);
+
+    nvclip::AudioStreamInfo ainfo;
+    ainfo.sample_rate = 48000;
+    ainfo.channels = 2;
+    ainfo.bitrate_bps = 192000;
+    muxer.UpdateAudioStreamInfo(ainfo);
+
+    uint64_t seq = 1;
+    for (uint64_t g = 1; g <= 2; ++g) {
+        const int64_t start_us = static_cast<int64_t>(g - 1) * 1000000LL;
+
+        nvclip::EncodedPacket kf;
+        kf.kind = nvclip::PacketKind::VideoAV1;
+        kf.pts_us = start_us;
+        kf.dts_us = start_us;
+        kf.duration_us = 500000;
+        kf.is_keyframe = true;
+        kf.gop_id = g;
+        kf.sequence_index = seq++;
+        kf.data.assign(16384, static_cast<uint8_t>(0x10 + g));
+        muxer.PushPacket(std::move(kf));
+
+        nvclip::EncodedPacket pf;
+        pf.kind = nvclip::PacketKind::VideoAV1;
+        pf.pts_us = start_us + 500000;
+        pf.dts_us = start_us + 500000;
+        pf.duration_us = 500000;
+        pf.is_keyframe = false;
+        pf.gop_id = g;
+        pf.sequence_index = seq++;
+        pf.data.assign(8192, static_cast<uint8_t>(0x20 + g));
+        muxer.PushPacket(std::move(pf));
+
+        nvclip::EncodedPacket audio;
+        audio.kind = nvclip::PacketKind::AudioMix;
+        audio.pts_us = start_us + 100000;
+        audio.dts_us = start_us + 100000;
+        audio.duration_us = 21333;
+        audio.is_keyframe = true;
+        audio.gop_id = g;
+        audio.sequence_index = seq++;
+        audio.data.assign(2048, static_cast<uint8_t>(0x30 + g));
+        muxer.PushPacket(std::move(audio));
+    }
+
+    EXPECT_TRUE(muxer.GetBufferedGopCount() == 2, "Should buffer 2 dummy GOPs before TriggerInstantReplaySave");
+    EXPECT_TRUE(muxer.GetBufferedBytes() > 0, "Buffered bytes should be > 0 before TriggerInstantReplaySave");
+
+    muxer.TriggerInstantReplaySave("TestGame", 0);
+
+    {
+        std::unique_lock<std::mutex> lock(cb_mutex);
+        const bool completed = cb_cv.wait_for(
+            lock, std::chrono::seconds(10), [&]() { return callback_fired; });
+        EXPECT_TRUE(completed, "TriggerInstantReplaySave completion callback must fire within timeout");
+    }
+
+    EXPECT_TRUE(muxer.GetBufferedBytes() == 0, "Buffered bytes must be 0 after Instant Replay save");
+    EXPECT_TRUE(muxer.GetBufferedGopCount() == 0, "Buffered GOP count must be 0 after Instant Replay save");
+    EXPECT_TRUE(muxer.SnapshotForTest().empty(), "SnapshotForTest must be empty after Instant Replay save");
+
+    muxer.Shutdown();
+    std::filesystem::remove_all(temp_dir, ec);
+
+    return g_failed_checks == before;
+}
+
 } // namespace
 
 int main() {
@@ -458,6 +567,9 @@ int main() {
 
     const bool t4 = TestBottleneckAlertHysteresis();
     std::cout << (t4 ? "  -> PASS\n" : "  -> FAIL\n");
+
+    const bool t5 = TestInstantReplaySaveClearsRam();
+    std::cout << (t5 ? "  -> PASS\n" : "  -> FAIL\n");
 
     if (g_failed_checks == 0) {
         std::cout << "=== ALL TESTS PASSED ===\n";
